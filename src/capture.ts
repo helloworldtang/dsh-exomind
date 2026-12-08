@@ -137,6 +137,14 @@ export function registerCapture(ctx: Context, options: CaptureOptions): () => Pr
   const pending: Promise<unknown>[] = [];
   const sleep = options.sleep ?? defaultSleep;
 
+  // 进程级节流（2026-12-08 生产事故）：服务端为每次 /suggest-topics 都要物化整图快照
+  // （admin 图谱 66MB），批量任务的子会话同时 dispose 会同秒打出 N 个 count=1——
+  // 结果是确定性的，N 次拿到的内容一字不差，纯浪费且把生产 web 推到内存冲顶。
+  // 建议本就是「安静出口」日志行：窗口内取一条足够；在途请求直接复用，不并发重发。
+  let suggestInflight: Promise<unknown> | null = null;
+  let lastSuggestAt = 0;
+  const SUGGEST_WINDOW_MS = 10 * 60_000;
+
   const disposers = [
     ctx.on("session/event", (session: object, event: { type: string; data?: unknown }) => {
       let buffer = buffers.get(session);
@@ -155,9 +163,10 @@ export function registerCapture(ctx: Context, options: CaptureOptions): () => Pr
       );
       const client = new ExoMindClient(target.baseUrl, target.apiKey, options.fetchImpl);
       // 主动建议(飞轮的「驱动下一轮摄入」腿):沉淀提交后顺带取一条选题建议,
-      // 与知情提示同通道输出;失败静默,不打扰退出流程
-      pending.push(
-        client
+      // 与知情提示同通道输出;失败静默,不打扰退出流程。
+      // 窗口节流+在途复用:批量 dispose 不逐会话重发(服务端每次都要物化整图,见上方注释)
+      if (suggestInflight === null && Date.now() - lastSuggestAt > SUGGEST_WINDOW_MS) {
+        const req: Promise<unknown> = client
           .get("/suggest-topics", { query: { count: 1 }, timeoutMs: 5_000 })
           .then((result) => {
             const topic = (
@@ -171,8 +180,13 @@ export function registerCapture(ctx: Context, options: CaptureOptions): () => Pr
               `ExoMind 建议下一步深挖: ${topic.topic}${why ? ` — ${String(why).slice(0, 120)}` : ""}`,
             );
           })
-          .catch(() => undefined),
-      );
+          .catch(() => undefined);
+        suggestInflight = req.finally(() => {
+          lastSuggestAt = Date.now();
+          suggestInflight = null;
+        });
+        pending.push(req);
+      }
       const digest = buffer.buildDigest({
         minUserChars: options.captureMinUserChars,
         minAssistantChars: options.captureMinAssistantChars,

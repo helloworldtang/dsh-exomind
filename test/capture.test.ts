@@ -200,6 +200,40 @@ test("dispose 顺带取一条选题建议,与知情提示同通道输出;失败�
   assert.ok(line && line.text.includes("ExoMind 电台分发"), "建议一行含主题");
 });
 
+test("批量 dispose 节流:同窗口多会话只发一次 suggest-topics;沉淀不受影响(12-08 事故回归护栏)", async () => {
+  // 12-08 生产事故:22 个批量子会话同时 dispose,逐会话各发一个 count=1 的建议请求
+  // (结果确定性、内容一字不差),叠加服务端每次物化整图,把生产 web 推到内存冲顶。
+  // 质量点:同窗口 N 次 dispose 只发 1 次建议请求;/ingest/async 沉淀逐会话照发不节流。
+  const calls: Array<{ url: string; body: unknown }> = [];
+  const fetchImpl = makeRecordingFetch(calls, (url) =>
+    url.includes("/suggest-topics") ? { topics: [{ topic: "节流验证主题" }] } : { job_id: "j" },
+  );
+  const { ctx, listeners } = makeCaptureCtx();
+  const drain = registerCapture(ctx as never, {
+    ...CAPTURE_OPTS,
+    baseUrl: "https://api.example.com",
+    apiKey: "k-1",
+    fetchImpl,
+  });
+  for (let i = 0; i < 3; i++) {
+    const session = {};
+    listeners.get("session/event")?.(session, userEvent(`批量会话 ${i} 的正经任务描述`));
+    listeners.get("session/event")?.(session, assistantEvent(LONG_ANSWER));
+    listeners.get("session/disposed")?.(session);
+  }
+  await drain();
+  assert.equal(
+    calls.filter((c) => c.url.includes("/suggest-topics")).length,
+    1,
+    "同窗口 3 次 dispose 只发 1 次建议请求",
+  );
+  assert.equal(
+    calls.filter((c) => c.url.includes("/ingest/async")).length,
+    3,
+    "沉淀提交逐会话照发,不受建议节流影响",
+  );
+});
+
 test("缓冲有界:超长会话条数封顶(保首条+最近),单条截断,digest 仍可构建", () => {
   const buffer = new CaptureBuffer();
   buffer.onEvent(userEvent("最初的任务描述,超过八个字"));
